@@ -14,13 +14,15 @@ try:
 except:
     backpack = None
 
+import torchvision
 from domainbed import networks
 from domainbed.lib.misc import (
     random_pairs_of_minibatches, split_meta_train_test, ParamDict,
     MovingAverage, ErmPlusPlusMovingAvg, l2_between_dicts, proj, Nonparametric,
             LARS,  SupConLossLambda
     )
-
+from domainbed.sam import SAM as SAM_Wrapper
+from domainbed.bypass_bn import disable_running_stats, enable_running_stats
 
 ALGORITHMS = [
     'ERM',
@@ -57,6 +59,7 @@ ALGORITHMS = [
     'RDM',
     'ADRMX',
     'URM',
+    'SAM'
 ]
 
 def get_algorithm_class(algorithm_name):
@@ -124,6 +127,38 @@ class ERM(Algorithm):
     def predict(self, x):
         return self.network(x)
 
+class SAM(Algorithm):
+    def __init__(self, input_shape, num_classes, num_domains, hparams):
+        super(SAM, self).__init__(input_shape, num_classes, num_domains,
+                                  hparams)
+        self.featurizer = networks.Featurizer(input_shape, self.hparams)
+        self.classifier = networks.Classifier(
+            self.featurizer.n_outputs,
+            num_classes,
+            self.hparams['nonlinear_classifier'])
+
+        self.network = nn.Sequential(self.featurizer, self.classifier)
+        self.base_optimizer = torch.optim.SGD
+        self.optimizer = SAM_Wrapper(self.network.parameters(), self.base_optimizer, rho=self.hparams["rho"], \
+            adaptive=False, lr=self.hparams["lr"], momentum=0.9, weight_decay=self.hparams['weight_decay'])
+
+    def update(self, minibatches, unlabeled=None):
+        enable_running_stats(self.network)
+        all_x = torch.cat([x for x, y in minibatches])
+        all_y = torch.cat([y for x, y in minibatches])
+        loss = F.cross_entropy(self.predict(all_x), all_y)
+        loss.backward()
+        self.optimizer.first_step(zero_grad=True)
+
+        disable_running_stats(self.network)
+        F.cross_entropy(self.predict(all_x), all_y).backward()
+        self.optimizer.second_step(zero_grad=True)
+
+        return {'loss': loss.item()}
+
+    def predict(self, x):
+        return self.network(x)
+    
 class ERMPlusPlus(Algorithm,ErmPlusPlusMovingAvg):
     """
     Empirical Risk Minimization with improvements (ERM++)
