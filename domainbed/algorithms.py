@@ -107,6 +107,13 @@ class ERM(Algorithm):
             self.hparams['nonlinear_classifier'])
 
         self.network = nn.Sequential(self.featurizer, self.classifier)
+
+        # Class-weighted cross entropy (as in RawNet2 baseline main.py).
+        # Assumes binary labels with bonafide == 1, spoof == 0.
+        if num_classes == 2:
+            self.register_buffer("ce_weight", torch.tensor([1.0, 9.0], dtype=torch.float))
+        else:
+            self.ce_weight = None
         self.optimizer = torch.optim.Adam(
             self.network.parameters(),
             lr=self.hparams["lr"],
@@ -116,7 +123,8 @@ class ERM(Algorithm):
     def update(self, minibatches, unlabeled=None):
         all_x = torch.cat([x for x, y in minibatches])
         all_y = torch.cat([y for x, y in minibatches])
-        loss = F.cross_entropy(self.predict(all_x), all_y)
+        weight = self.ce_weight if getattr(self, "ce_weight", None) is not None else None
+        loss = F.cross_entropy(self.predict(all_x), all_y, weight=weight)
 
         self.optimizer.zero_grad()
         loss.backward()
@@ -230,7 +238,7 @@ class ERMPlusPlus(Algorithm,ErmPlusPlusMovingAvg):
         loss.backward()
         selected_optimizer.step()
         self.update_sma()
-        if not self.hparams["freeze_bn"]:
+        if not self.hparams.get("freeze_bn", False):
             self.network_sma.train()
             self.network_sma(all_x)
 

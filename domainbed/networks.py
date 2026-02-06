@@ -1,250 +1,205 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 
+"""Neural network backbones.
+
+This repo has been adapted for audio deepfake / anti-spoofing.
+Vision backbones (ResNet/ViT/etc) are intentionally removed.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+from pathlib import Path
+from typing import Any, Dict, Optional
+
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import torchvision.models
-
-from domainbed.lib import wide_resnet
-import copy
-
-import timm
-
-
-def remove_batch_norm_from_resnet(model):
-    fuse = torch.nn.utils.fusion.fuse_conv_bn_eval
-    model.eval()
-
-    model.conv1 = fuse(model.conv1, model.bn1)
-    model.bn1 = Identity()
-
-    for name, module in model.named_modules():
-        if name.startswith("layer") and len(name) == 6:
-            for b, bottleneck in enumerate(module):
-                for name2, module2 in bottleneck.named_modules():
-                    if name2.startswith("conv"):
-                        bn_name = "bn" + name2[-1]
-                        setattr(bottleneck, name2,
-                                fuse(module2, getattr(bottleneck, bn_name)))
-                        setattr(bottleneck, bn_name, Identity())
-                if isinstance(bottleneck.downsample, torch.nn.Sequential):
-                    bottleneck.downsample[0] = fuse(bottleneck.downsample[0],
-                                                    bottleneck.downsample[1])
-                    bottleneck.downsample[1] = Identity()
-    model.train()
-    return model
 
 
 class Identity(nn.Module):
-    """An identity layer"""
     def __init__(self):
-        super(Identity, self).__init__()
+        super().__init__()
 
     def forward(self, x):
         return x
 
 
-class MLP(nn.Module):
-    """Just  an MLP"""
-    def __init__(self, n_inputs, n_outputs, hparams):
-        super(MLP, self).__init__()
-        self.input = nn.Linear(n_inputs, hparams['mlp_width'])
-        self.dropout = nn.Dropout(hparams['mlp_dropout'])
-        self.hiddens = nn.ModuleList([
-            nn.Linear(hparams['mlp_width'], hparams['mlp_width'])
-            for _ in range(hparams['mlp_depth']-2)])
-        self.output = nn.Linear(hparams['mlp_width'], n_outputs)
-        self.n_outputs = n_outputs
-        self.activation = nn.Identity() # for URM; does not affect other algorithms
+def _load_module_from_file(module_name: str, file_path: Path):
+    """Load a python module from an arbitrary path (works for folders with hyphens)."""
+    spec = importlib.util.spec_from_file_location(module_name, str(file_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load module {module_name} from {file_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-    def forward(self, x):
-        x = self.input(x)
-        x = self.dropout(x)
-        x = F.relu(x)
-        for hidden in self.hiddens:
-            x = hidden(x)
-            x = self.dropout(x)
-            x = F.relu(x)
-        x = self.output(x)
-        x = self.activation(x) # for URM; does not affect other algorithms
+
+def _as_batch_waveform(x: torch.Tensor) -> torch.Tensor:
+    """Normalize audio tensor to shape (B, T)."""
+    if x.ndim == 1:
+        return x.unsqueeze(0)
+    if x.ndim == 2:
         return x
-
-class DinoV2(torch.nn.Module):
-    """ """
-    def __init__(self,input_shape, hparams):
-        super(DinoV2, self).__init__()
-
-        self.network = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitb14')
-        self.n_outputs =  5 * 768
-
-        nc = input_shape[0]
-
-        if nc != 3:
-            raise RuntimeError("Inputs must have 3 channels")
-
-        self.hparams = hparams
-        self.dropout = nn.Dropout(hparams['vit_dropout'])
-
-        if hparams["vit_attn_tune"]:
-            for n,p in self.network.named_parameters():
-                if 'attn' in n:
-                    p.requires_grad = True
-                else:
-                    p.requires_grad = False
+    if x.ndim == 3:
+        # (B, 1, T) or (B, T, 1)
+        if x.shape[1] == 1:
+            return x[:, 0, :]
+        if x.shape[2] == 1:
+            return x[:, :, 0]
+    raise ValueError(f"Expected waveform with shape (B,T) / (B,1,T) / (B,T,1); got {tuple(x.shape)}")
 
 
-    def forward(self, x):
-        x = self.network.get_intermediate_layers(x, n=4, return_class_token=True)
-        linear_input = torch.cat([
-            x[0][1],
-            x[1][1],
-            x[2][1],
-            x[3][1],
-            x[3][0].mean(1)
-            ], dim=1)
-        return self.dropout(linear_input)
+class RawNet2Featurizer(nn.Module):
+    """RawNet2 (end-to-end) as a DomainBed featurizer.
 
-
-class ResNet(torch.nn.Module):
-    """ResNet with the softmax chopped off and the batchnorm frozen"""
-    def __init__(self, input_shape, hparams):
-        super(ResNet, self).__init__()
-        if hparams['resnet18']:
-            self.network = torchvision.models.resnet18(pretrained=True)
-            self.n_outputs = 512
-        else:
-            self.network = torchvision.models.resnet50(pretrained=True)
-            self.n_outputs = 2048
-
-        if hparams['resnet50_augmix']:
-            self.network = timm.create_model('resnet50.ram_in1k', pretrained=True)
-            self.n_outputs = 2048
-
-        # self.network = remove_batch_norm_from_resnet(self.network)
-
-        # adapt number of channels
-        nc = input_shape[0]
-        if nc != 3:
-            tmp = self.network.conv1.weight.data.clone()
-
-            self.network.conv1 = nn.Conv2d(
-                nc, 64, kernel_size=(7, 7),
-                stride=(2, 2), padding=(3, 3), bias=False)
-
-            for i in range(nc):
-                self.network.conv1.weight.data[:, i, :, :] = tmp[:, i % 3, :, :]
-
-        # save memory
-        del self.network.fc
-        self.network.fc = Identity()
-
-        if hparams["freeze_bn"]:
-            self.freeze_bn()
-        self.hparams = hparams
-        self.dropout = nn.Dropout(hparams['resnet_dropout'])
-        self.activation = nn.Identity() # for URM; does not affect other algorithms
-
-    def forward(self, x):
-        """Encode x into a feature vector of size n_outputs."""
-        return self.activation(self.dropout(self.network(x)))
-
-    def train(self, mode=True):
-        """
-        Override the default train() to freeze the BN parameters
-        """
-        super().train(mode)
-        if self.hparams["freeze_bn"]:
-            self.freeze_bn()
-
-    def freeze_bn(self):
-        for m in self.network.modules():
-            if isinstance(m, nn.BatchNorm2d):
-                m.eval()
-
-
-class MNIST_CNN(nn.Module):
+    We expose embeddings by capturing the output of fc1_gru with a forward hook.
     """
-    Hand-tuned architecture for MNIST.
-    Weirdness I've noticed so far with this architecture:
-    - adding a linear layer after the mean-pool in features hurts
-        RotatedMNIST-100 generalization severely.
+
+    def __init__(self, hparams: Dict[str, Any]):
+        super().__init__()
+
+        rawnet_model_path = Path(__file__).resolve().parent / "rawnet2-antispoofing" / "model.py"
+        rawnet_module = _load_module_from_file("domainbed_rawnet2_model", rawnet_model_path)
+        RawNet = rawnet_module.RawNet
+
+        d_args = {
+            "first_conv": int(hparams.get("rawnet2_first_conv", 128)),
+            "in_channels": int(hparams.get("rawnet2_in_channels", 1)),
+            "filts": hparams.get(
+                "rawnet2_filts",
+                [128, [128, 128], [128, 512], [512, 512]],
+            ),
+            "gru_node": int(hparams.get("rawnet2_gru_node", 1024)),
+            "nb_gru_layer": int(hparams.get("rawnet2_nb_gru_layer", 3)),
+            "nb_fc_node": int(hparams.get("rawnet2_nb_fc_node", 1024)),
+            "nb_classes": int(hparams.get("rawnet2_nb_classes", 2)),
+        }
+
+        # DomainBed will move the module to GPU later; RawNet2 internally uses
+        # its own `device` attribute, so we update it dynamically in forward().
+        self.rawnet = RawNet(d_args=d_args, device=torch.device("cpu"))
+        self.n_outputs = d_args["nb_fc_node"]
+
+        self._last_emb: Optional[torch.Tensor] = None
+
+        def _hook(_module, _inputs, output):
+            self._last_emb = output
+
+        self.rawnet.fc1_gru.register_forward_hook(_hook)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = _as_batch_waveform(x).float()
+
+        # Keep RawNet2's internal device fields in sync.
+        device = x.device
+        if getattr(self.rawnet, "device", None) != device:
+            self.rawnet.device = device
+            if hasattr(self.rawnet, "Sinc_conv") and hasattr(self.rawnet.Sinc_conv, "device"):
+                self.rawnet.Sinc_conv.device = device
+
+        self._last_emb = None
+        _ = self.rawnet(x, is_test=False)
+        if self._last_emb is None:
+            raise RuntimeError("RawNet2 embedding hook did not fire; fc1_gru may be missing.")
+        return self._last_emb
+
+
+class AASISTFeaturizer(nn.Module):
+    """AASIST as a DomainBed featurizer.
+
+    The AASIST `Model` returns (embedding, logits). We use the embedding.
     """
-    n_outputs = 128
 
-    def __init__(self, input_shape):
-        super(MNIST_CNN, self).__init__()
-        self.conv1 = nn.Conv2d(input_shape[0], 64, 3, 1, padding=1)
-        self.conv2 = nn.Conv2d(64, 128, 3, stride=2, padding=1)
-        self.conv3 = nn.Conv2d(128, 128, 3, 1, padding=1)
-        self.conv4 = nn.Conv2d(128, 128, 3, 1, padding=1)
+    def __init__(self, hparams: Dict[str, Any]):
+        super().__init__()
 
-        self.bn0 = nn.GroupNorm(8, 64)
-        self.bn1 = nn.GroupNorm(8, 128)
-        self.bn2 = nn.GroupNorm(8, 128)
-        self.bn3 = nn.GroupNorm(8, 128)
+        aasist_model_path = Path(__file__).resolve().parent / "aasist" / "models" / "AASIST.py"
+        aasist_module = _load_module_from_file("domainbed_aasist_model", aasist_model_path)
+        AASISTModel = aasist_module.Model
 
-        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
-        self.activation = nn.Identity() # for URM; does not affect other algorithms
+        d_args = {
+            "nb_samp": int(hparams.get("aasist_nb_samp", 64600)),
+            "first_conv": int(hparams.get("aasist_first_conv", 128)),
+            "filts": hparams.get(
+                "aasist_filts",
+                [70, [1, 32], [32, 32], [32, 64], [64, 64]],
+            ),
+            "gat_dims": hparams.get("aasist_gat_dims", [64, 32]),
+            "pool_ratios": hparams.get("aasist_pool_ratios", [0.5, 0.7, 0.5, 0.5]),
+            "temperatures": hparams.get("aasist_temperatures", [2.0, 2.0, 100.0, 100.0]),
+        }
 
-    def forward(self, x):
-        x = self.conv1(x)
-        x = F.relu(x)
-        x = self.bn0(x)
+        self.aasist = AASISTModel(d_args)
+        self.n_outputs = 5 * int(d_args["gat_dims"][1])
 
-        x = self.conv2(x)
-        x = F.relu(x)
-        x = self.bn1(x)
-
-        x = self.conv3(x)
-        x = F.relu(x)
-        x = self.bn2(x)
-
-        x = self.conv4(x)
-        x = F.relu(x)
-        x = self.bn3(x)
-
-        x = self.avgpool(x)
-        x = x.view(len(x), -1)
-        return self.activation(x)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = _as_batch_waveform(x).float()
+        emb, _logits = self.aasist(x, Freq_aug=False)
+        return emb
 
 
-class ContextNet(nn.Module):
-    def __init__(self, input_shape):
-        super(ContextNet, self).__init__()
+class SSLFeaturizer(nn.Module):
+    """SSL anti-spoofing model as a DomainBed featurizer.
 
-        # Keep same dimensions
-        padding = (5 - 1) // 2
-        self.context_net = nn.Sequential(
-            nn.Conv2d(input_shape[0], 64, 5, padding=padding),
-            nn.BatchNorm2d(64),
-            nn.ReLU(),
-            nn.Conv2d(64, 64, 5, padding=padding),
-            nn.BatchNorm2d(64),
-            nn.ReLU(),
-            nn.Conv2d(64, 1, 5, padding=padding),
-        )
+    The SSL model returns logits only; we capture the embedding by hooking the
+    input to `out_layer`.
+    """
 
-    def forward(self, x):
-        return self.context_net(x)
+    def __init__(self, hparams: Dict[str, Any]):
+        super().__init__()
+
+        ssl_model_path = Path(__file__).resolve().parent / "SSL_Anti-spoofing" / "model.py"
+        try:
+            ssl_module = _load_module_from_file("domainbed_ssl_model", ssl_model_path)
+        except ModuleNotFoundError as e:
+            raise ModuleNotFoundError(
+                "SSL backbone requires additional dependencies (notably `fairseq`). "
+                "Install SSL_Anti-spoofing requirements or choose a different audio_backbone."
+            ) from e
+
+        SSLModel = ssl_module.Model
+        device = torch.device("cpu")
+
+        # The upstream SSL model expects an `args` object; dict works for our usage.
+        args = {"ssl_cp_path": hparams.get("ssl_cp_path", None)}
+        self.ssl = SSLModel(args=args, device=device)
+
+        self._last_emb: Optional[torch.Tensor] = None
+
+        def _pre_hook(_module, inputs):
+            # inputs is a tuple; first element is last_hidden
+            self._last_emb = inputs[0]
+
+        self.ssl.out_layer.register_forward_pre_hook(_pre_hook)
+        self.n_outputs = int(self.ssl.out_layer.in_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = _as_batch_waveform(x).float()
+        # SSL code expects (B, T, 1)
+        if x.ndim == 2:
+            x = x.unsqueeze(-1)
+
+        self._last_emb = None
+        _ = self.ssl(x)
+        if self._last_emb is None:
+            raise RuntimeError("SSL embedding hook did not fire; out_layer may be missing.")
+        return self._last_emb
 
 
 def Featurizer(input_shape, hparams):
-    """Auto-select an appropriate featurizer for the given input shape."""
-    if len(input_shape) == 1:
-        return MLP(input_shape[0], hparams["mlp_width"], hparams)
-    elif input_shape[1:3] == (28, 28):
-        return MNIST_CNN(input_shape)
-    elif input_shape[1:3] == (32, 32):
-        return wide_resnet.Wide_ResNet(input_shape, 16, 2, 0.)
-    elif input_shape[1:3] == (224, 224):
-        if hparams["vit"]:
-            if hparams["dinov2"]:
-                return DinoV2(input_shape, hparams)
-            else:
-                raise NotImplementedError
-        return ResNet(input_shape, hparams)
-    else:
-        raise NotImplementedError
+    """Select an audio backbone.
+
+    Set `hparams['audio_backbone']` to one of: rawnet2 | aasist | aasist-l | ssl
+    """
+    backbone = str(hparams.get("audio_backbone", "rawnet2")).lower()
+    if backbone in {"rawnet2", "rawnet"}:
+        return RawNet2Featurizer(hparams)
+    if backbone in {"aasist", "aasist-l", "aasist_l", "aasistl"}:
+        return AASISTFeaturizer(hparams)
+    if backbone in {"ssl", "wav2vec", "xlsr"}:
+        return SSLFeaturizer(hparams)
+    raise NotImplementedError(f"Unknown audio_backbone: {backbone}")
 
 
 def Classifier(in_features, out_features, is_nonlinear=False):
@@ -254,9 +209,9 @@ def Classifier(in_features, out_features, is_nonlinear=False):
             torch.nn.ReLU(),
             torch.nn.Linear(in_features // 2, in_features // 4),
             torch.nn.ReLU(),
-            torch.nn.Linear(in_features // 4, out_features))
-    else:
-        return torch.nn.Linear(in_features, out_features)
+            torch.nn.Linear(in_features // 4, out_features),
+        )
+    return torch.nn.Linear(in_features, out_features)
 
 
 class WholeFish(nn.Module):

@@ -2,6 +2,10 @@
 import numpy as np
 from domainbed.lib import misc
 
+import json
+from pathlib import Path
+from typing import Any, Dict, Optional
+
 
 def _define_hparam(hparams, hparam_name, default_val, random_val_fn):
     hparams[hparam_name] = (hparams, hparam_name, default_val, random_val_fn)
@@ -28,20 +32,43 @@ def _hparams(algorithm, dataset, random_seed):
     # Unconditional hparam definitions.
 
     _hparam('data_augmentation', True, lambda r: True)
-    _hparam('resnet18', False, lambda r: False)
-    _hparam('resnet50_augmix', True, lambda r: True)
-    _hparam('dinov2', False, lambda r: False)
-    _hparam('vit', False, lambda r: False)
-    _hparam('vit_attn_tune', False, lambda r: False)
-    _hparam('freeze_bn', False, lambda r: False)
     _hparam('lars', False, lambda r: False)
     _hparam('linear_steps', 500, lambda r: 500)
-    _hparam('resnet_dropout', 0., lambda r: r.choice([0., 0.1, 0.5]))
-    _hparam('vit_dropout', 0., lambda r: r.choice([0., 0.1, 0.5]))
     _hparam('class_balanced', False, lambda r: False)
     # TODO: nonlinear classifiers disabled
     _hparam('nonlinear_classifier', False,
             lambda r: bool(r.choice([False, False])))
+
+    # Audio (deepfake / anti-spoofing) hparams.
+    # These are unconditional so sweeps/tests have a stable key set.
+    _hparam('audio_backbone', 'rawnet2', lambda r: str(r.choice(['rawnet2', 'aasist', 'aasist-l', 'ssl'])))
+    _hparam('audio_sample_rate', 16000, lambda r: int(r.choice([8000, 16000])))
+    _hparam('audio_seconds', 4.0, lambda r: float(r.choice([2.0, 3.0, 4.0, 6.0])))
+    _hparam('audio_num_samples', 64000, lambda r: int(r.choice([32000, 48000, 64000, 96000])))
+    _hparam('audio_random_crop', True, lambda r: True)
+    _hparam('audio_pad_mode', 'repeat', lambda r: str(r.choice(['repeat', 'zero'])))
+
+    # RawNet2 backbone config (domainbed/rawnet2-antispoofing).
+    _hparam('rawnet2_first_conv', 128, lambda r: int(r.choice([64, 128, 256])))
+    _hparam('rawnet2_in_channels', 1, lambda r: 1)
+    _hparam('rawnet2_filts', [128, [128, 128], [128, 512], [512, 512]],
+            lambda r: [128, [128, 128], [128, 512], [512, 512]])
+    _hparam('rawnet2_gru_node', 1024, lambda r: int(r.choice([512, 1024])))
+    _hparam('rawnet2_nb_gru_layer', 3, lambda r: int(r.choice([1, 2, 3])))
+    _hparam('rawnet2_nb_fc_node', 1024, lambda r: int(r.choice([256, 512, 1024])))
+    _hparam('rawnet2_nb_classes', 2, lambda r: 2)
+
+    # AASIST backbone config (domainbed/aasist).
+    _hparam('aasist_nb_samp', 64600, lambda r: int(r.choice([32000, 64000, 64600])))
+    _hparam('aasist_first_conv', 128, lambda r: int(r.choice([64, 128, 256])))
+    _hparam('aasist_filts', [70, [1, 32], [32, 32], [32, 64], [64, 64]],
+            lambda r: [70, [1, 32], [32, 32], [32, 64], [64, 64]])
+    _hparam('aasist_gat_dims', [64, 32], lambda r: [64, 32])
+    _hparam('aasist_pool_ratios', [0.5, 0.7, 0.5, 0.5], lambda r: [0.5, 0.7, 0.5, 0.5])
+    _hparam('aasist_temperatures', [2.0, 2.0, 100.0, 100.0], lambda r: [2.0, 2.0, 100.0, 100.0])
+
+    # SSL backbone config (domainbed/SSL_Anti-spoofing).
+    _hparam('ssl_cp_path', 'xlsr2_300m.pt', lambda r: 'xlsr2_300m.pt')
 
     # Algorithm-specific hparam definitions. Each block of code below
     # corresponds to exactly one algorithm.
@@ -258,3 +285,155 @@ def default_hparams(algorithm, dataset):
 
 def random_hparams(algorithm, dataset, seed):
     return {a: c for a, (b, c) in _hparams(algorithm, dataset, seed).items()}
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def _normalize_backbone_name(backbone: str) -> str:
+    b = str(backbone).strip().lower()
+    if b in {"rawnet", "rawnet2"}:
+        return "rawnet2"
+    if b in {"aasist", "aasist-l", "aasist_l", "aasistl"}:
+        return "aasist-l" if b in {"aasist-l", "aasist_l", "aasistl"} else "aasist"
+    if b in {"ssl", "wav2vec", "xlsr"}:
+        return "ssl"
+    return b
+
+
+def _maybe_import_yaml():
+    try:
+        import yaml  # type: ignore
+
+        return yaml
+    except Exception:
+        return None
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    with path.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _read_yaml(path: Path) -> Dict[str, Any]:
+    yaml = _maybe_import_yaml()
+    if yaml is None:
+        raise RuntimeError(
+            "PyYAML is required to read RawNet2 YAML defaults. "
+            "Install `PyYAML` or set RawNet2 hparams manually."
+        )
+    with path.open("r", encoding="utf-8") as f:
+        obj = yaml.safe_load(f)
+    if not isinstance(obj, dict):
+        raise ValueError(f"Unexpected YAML structure in {path}")
+    return obj
+
+
+def get_audio_backbone_defaults(audio_backbone: str) -> Dict[str, Any]:
+    """Return default hparams for the selected audio backbone.
+
+    Sources:
+    - AASIST: domainbed/aasist/config/AASIST.conf
+    - AASIST-L: domainbed/aasist/config/AASIST-L.conf
+    - RawNet2: domainbed/rawnet2-antispoofing/model_config_RawNet2.yaml
+    - SSL: defaults taken from SSL_Anti-spoofing main scripts (argparse defaults)
+    """
+    backbone = _normalize_backbone_name(audio_backbone)
+    root = _repo_root()
+
+    if backbone in {"aasist", "aasist-l"}:
+        conf_path = root / "aasist" / "config" / ("AASIST-L.conf" if backbone == "aasist-l" else "AASIST.conf")
+        conf = _read_json(conf_path)
+        model_cfg = conf.get("model_config", {})
+        optim_cfg = conf.get("optim_config", {})
+
+        defaults: Dict[str, Any] = {}
+        defaults["audio_backbone"] = "aasist-l" if backbone == "aasist-l" else "aasist"
+
+        nb_samp = int(model_cfg.get("nb_samp", 64600))
+        defaults["audio_sample_rate"] = 16000
+        defaults["audio_num_samples"] = nb_samp
+        defaults["audio_seconds"] = float(nb_samp) / float(defaults["audio_sample_rate"])
+
+        defaults["aasist_nb_samp"] = nb_samp
+        defaults["aasist_first_conv"] = int(model_cfg.get("first_conv", 128))
+        defaults["aasist_filts"] = model_cfg.get("filts")
+        defaults["aasist_gat_dims"] = model_cfg.get("gat_dims")
+        defaults["aasist_pool_ratios"] = model_cfg.get("pool_ratios")
+        defaults["aasist_temperatures"] = model_cfg.get("temperatures")
+
+        defaults["batch_size"] = int(conf.get("batch_size", 24))
+        defaults["lr"] = float(optim_cfg.get("base_lr", 1e-4))
+        defaults["weight_decay"] = float(optim_cfg.get("weight_decay", 1e-4))
+        return defaults
+
+    if backbone == "rawnet2":
+        yaml_path = root / "rawnet2-antispoofing" / "model_config_RawNet2.yaml"
+        cfg = _read_yaml(yaml_path)
+        model = cfg.get("model", {})
+        if not isinstance(model, dict):
+            model = {}
+
+        defaults = {
+            "audio_backbone": "rawnet2",
+            "audio_sample_rate": 16000,
+            "audio_num_samples": int(model.get("nb_samp", 64000)),
+            "audio_seconds": float(int(model.get("nb_samp", 64000))) / 16000.0,
+            "rawnet2_first_conv": int(model.get("first_conv", 128)),
+            "rawnet2_in_channels": int(model.get("in_channels", 1)),
+            "rawnet2_filts": model.get("filts"),
+            "rawnet2_gru_node": int(model.get("gru_node", 1024)),
+            "rawnet2_nb_gru_layer": int(model.get("nb_gru_layer", 3)),
+            "rawnet2_nb_fc_node": int(model.get("nb_fc_node", 1024)),
+            "rawnet2_nb_classes": int(model.get("nb_classes", 2)),
+            "batch_size": int(cfg.get("batch_size", 32)),
+            "lr": float(cfg.get("lr", 1e-4)),
+            "weight_decay": float(cfg.get("wd", 1e-4)),
+        }
+        return defaults
+
+    if backbone == "ssl":
+        # From SSL_Anti-spoofing/main_SSL_LA.py and main_SSL_DF.py argparse defaults.
+        defaults = {
+            "audio_backbone": "ssl",
+            "audio_sample_rate": 16000,
+            "audio_num_samples": 64600,
+            "audio_seconds": 64600.0 / 16000.0,
+            "batch_size": 14,
+            "lr": 1e-6,
+            "weight_decay": 1e-4,
+        }
+        return defaults
+
+    return {}
+
+
+def apply_audio_backbone_defaults(
+    hparams: Dict[str, Any],
+    *,
+    cli_hparams: Optional[Dict[str, Any]] = None,
+    force: bool = True,
+) -> Dict[str, Any]:
+    """Apply default hparams for the selected audio backbone.
+
+    This is designed to be called *after* `hparams.update(cli_hparams)`.
+
+    Behavior:
+    - Applies both training (lr, weight_decay, batch_size) and architecture defaults.
+    - Does NOT override keys explicitly set in `cli_hparams`.
+    - If `force=True`, overrides non-CLI values even if they came from random sweeps.
+    """
+    cli_hparams = cli_hparams or {}
+    backbone = _normalize_backbone_name(hparams.get("audio_backbone", ""))
+    defaults = get_audio_backbone_defaults(backbone)
+    if not defaults:
+        return hparams
+
+    for key, value in defaults.items():
+        if key in cli_hparams:
+            continue
+        if force or (key not in hparams):
+            if value is not None:
+                hparams[key] = value
+    return hparams

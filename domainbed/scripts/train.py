@@ -78,7 +78,13 @@ if __name__ == "__main__":
         hparams = hparams_registry.random_hparams(args.algorithm, args.dataset,
             misc.seed_hash(args.hparams_seed, args.trial_seed))
     if args.hparams:
-        hparams.update(json.loads(args.hparams))
+        cli_hparams = json.loads(args.hparams)
+        hparams.update(cli_hparams)
+    else:
+        cli_hparams = {}
+
+    # Apply backbone-specific defaults after `audio_backbone` is known.
+    hparams_registry.apply_audio_backbone_defaults(hparams, cli_hparams=cli_hparams)
 
     print('HParams:')
     for k, v in sorted(hparams.items()):
